@@ -24,8 +24,18 @@ file. Nothing here leaks an edge: the ticks are a random walk.
 
 Real `.scid` record layout (Sierra Chart, little-endian) — we mirror a faithful subset:
     SCDateTime  int64   microseconds
-    Open/High/Low/Close  4x float32   (for a pure tick, all four == the trade price)
+    Open/High/Low/Close  4x float32
     NumTrades / TotalVolume / BidVolume / AskVolume   4x uint32
+
+THE TRAP IN THOSE FOUR FLOATS. In a tick record, only **Close** is the trade price. In
+files recorded from around September 2014 on, **High holds the ask and Low holds the
+bid** at the moment of the trade, and Open is 0 or a marker value. They are NOT the bar's
+high and low. (Older files store the trade price in all four.) Build bars from High/Low and every bar comes out about one
+spread too wide, an optimistic bias that flatters any breakout or stop-run test. So the
+reader below takes the price from Close only, and this file writes a bid/ask into
+High/Low exactly like a modern file, so you can see the trap and not just read about it.
+Before trusting any reader on your own data, rebuild a few bars and check them against
+the bars Sierra Chart draws. If they don't match to the tick, the reader is wrong.
 """
 
 from __future__ import annotations
@@ -45,6 +55,7 @@ _HEADER = struct.pack("<4sIII40x", _MAGIC, _HEADER_SIZE, _RECORD_SIZE, 1)   # 56
 _RECORD = struct.Struct("<q4f4I")                                            # 40 bytes
 
 MINUTE_US = 60_000_000
+SPREAD = 0.25            # one ES/NQ tick: the synthetic bid/ask written into High/Low
 
 
 @dataclass
@@ -78,15 +89,17 @@ def synth_ticks(seed: int, n_minutes: int = 390, ticks_per_min: int = 20,
 def write_scid_like(path: str, ticks: list[Tick]) -> int:
     """Write ticks to a synthetic `.scid`-shaped binary file. Returns bytes written.
 
-    For a pure tick, Sierra stores Open==High==Low==Close==price. We do the same, so the
-    file you read back is byte-shaped like the real thing — you're learning the actual
-    parse, just on data that can't leak an edge.
+    Like a modern Sierra tick record: Close = the trade price, High = the ask, Low = the
+    bid (a one-tick spread around the print here). The file you read back is byte-shaped
+    like the real thing, trap included. You're learning the actual parse, just on data that
+    can't leak an edge.
     """
     with open(path, "wb") as f:
         f.write(_HEADER)
         for tk in ticks:
             p = tk.price
-            f.write(_RECORD.pack(tk.t_us, p, p, p, p, 1, tk.volume, 0, 0))
+            ask, bid = p + SPREAD / 2, p - SPREAD / 2      # modern layout: High=ask, Low=bid
+            f.write(_RECORD.pack(tk.t_us, p, ask, bid, p, 1, tk.volume, 0, 0))
     return _HEADER_SIZE + len(ticks) * _RECORD_SIZE
 
 
@@ -105,7 +118,9 @@ def read_scid_like(path: str) -> list[Tick]:
         f.seek(header_size)                       # records begin after the header
         ticks: list[Tick] = []
         while (raw := f.read(record_size)) and len(raw) == record_size:
-            t_us, _o, _h, _l, close, _ntr, total_vol, _bid, _ask = _RECORD.unpack(raw)
+            # Close is the trade price. High/Low are the ask/bid in a modern tick record,
+            # NOT the bar's extremes: never build bars from them.
+            t_us, _o, _ask_px, _bid_px, close, _ntr, total_vol, _bid_vol, _ask_vol = _RECORD.unpack(raw)
             ticks.append(Tick(t_us=t_us, price=close, volume=total_vol))
     return ticks
 
